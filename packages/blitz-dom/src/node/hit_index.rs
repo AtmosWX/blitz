@@ -1,5 +1,5 @@
-//! Hit testing a node with many paint children (a table's cells, a long list's rows) without
-//! visiting every child: children laid out top to bottom are found by binary search.
+//! Hit testing and painting a node with many paint children (a table's cells, a long list's rows)
+//! without visiting every child: children laid out top to bottom are found by binary search.
 
 use std::sync::atomic::Ordering;
 
@@ -56,17 +56,18 @@ impl Iterator for HitCandidates {
 }
 
 impl Runs {
-    /// Each run, last first: its children that start above `y`, back to the last that reaches
-    /// down to it.
-    fn candidates(&self, y: f32) -> Vec<usize> {
+    /// The children whose band can meet `top..=bottom`, topmost (last painted) first: in each
+    /// run, last first, those starting above `bottom`, back to the last that reaches down to
+    /// `top`.
+    fn in_band(&self, top: f32, bottom: f32) -> Vec<usize> {
         let mut candidates = Vec::new();
         let ends = self.starts[1..].iter().copied().chain([self.extents.len()]);
         let runs: Vec<_> = self.starts.iter().copied().zip(ends).collect();
         for &(start, end) in runs.iter().rev() {
             let run = &self.extents[start..end];
-            let above = start + run.partition_point(|&(top, _)| top <= y);
+            let above = start + run.partition_point(|&(child_top, _)| child_top <= bottom);
             for index in (start..above).rev() {
-                if self.extents[index].1 < y {
+                if self.extents[index].1 < top {
                     break;
                 }
                 candidates.push(index);
@@ -88,6 +89,39 @@ impl Node {
         if tests::UNINDEXED.get() {
             return all;
         }
+        match self.with_child_runs(children, scale, |runs| runs.in_band(y, y)) {
+            Some(candidates) => HitCandidates::Some(candidates.into_iter()),
+            None => all,
+        }
+    }
+
+    /// The paint children (indices into [`Node::paint_children`], in paint order) that can be
+    /// visible in the band `top..=bottom` of this node, in CSS pixels where its children's
+    /// layout locations are (its border box's coordinates, scrolled by its scroll offset): with
+    /// many children laid out top to bottom, those around the band, found by binary search
+    /// instead of visiting each. Each covers its box and scrollable overflow, so a painter
+    /// culling on those keeps the same children. `None` when the node doesn't index its
+    /// children (fewer than 32, or not in order enough): any of them can be.
+    pub fn paint_children_in_band(&self, top: f32, bottom: f32, scale: f64) -> Option<Vec<usize>> {
+        let paint_children = self.paint_children.borrow();
+        let children = paint_children.as_deref()?;
+        if children.len() < MIN_INDEXED_CHILDREN {
+            return None;
+        }
+        let mut in_band =
+            self.with_child_runs(children, scale, |runs| runs.in_band(top, bottom))?;
+        in_band.reverse();
+        Some(in_band)
+    }
+
+    /// `f` with this node's index of `children` (its paint children), built if it's for an
+    /// earlier geometry generation; `None` if the children can't be indexed.
+    fn with_child_runs<T>(
+        &self,
+        children: &[NodeId],
+        scale: f64,
+        f: impl FnOnce(&Runs) -> T,
+    ) -> Option<T> {
         let generation = self.tree().geometry_generation();
         let mut index = self.hit_index.borrow_mut();
         if !index
@@ -100,10 +134,7 @@ impl Node {
                 runs: runs(self.tree(), children, scale),
             });
         }
-        match index.as_ref().and_then(|index| index.runs.as_ref()) {
-            Some(runs) => HitCandidates::Some(runs.candidates(y).into_iter()),
-            None => all,
-        }
+        index.as_ref()?.runs.as_ref().map(f)
     }
 
     /// The band of `y`, in the parent's scrolled content coordinates, where `hit_inner` can hit
@@ -124,9 +155,12 @@ impl Node {
         top = top.min(origin + content.top() + layout.border.top);
         bottom = bottom
             .max(origin + content.bottom() + layout.border.top + layout.scrollbar_size.height);
+        // Scrolled (where `hit_inner` tests it) and unscrolled (where a painter culls on it).
         let overflow = *self.scrollable_overflow();
-        top = top.min(origin + (overflow.y0 / scale) as f32);
-        bottom = bottom.max(origin + (overflow.y1 / scale) as f32);
+        for origin in [origin, box_top] {
+            top = top.min(origin + (overflow.y0 / scale) as f32);
+            bottom = bottom.max(origin + (overflow.y1 / scale) as f32);
+        }
         if let Some(sc) = &self.stacking_context {
             let hoisted = sc.hoisted_content_bbox(self.tree(), self.id, scale);
             top = top.min(origin + hoisted.top);
@@ -247,6 +281,35 @@ mod tests {
         assert_eq!(hits(false), hits(true));
     }
 
+    /// Over bands down the page: `paint_children_in_band` keeps every child of `parent` that a
+    /// painter culling on box and scrollable overflow would paint there, in paint order.
+    fn assert_bands_cover(doc: &BaseDocument, parent: NodeId) {
+        let node = &doc.nodes[parent];
+        let children = node.paint_children.borrow().clone().unwrap().to_vec();
+        let scroll = node.scroll_offset().y as f32;
+        for top in (-50..600).step_by(17) {
+            let (top, bottom) = (top as f32 + scroll, top as f32 + scroll + 40.0);
+            let in_band = node
+                .paint_children_in_band(top, bottom, 1.0)
+                .expect("not indexed");
+            assert!(in_band.is_sorted(), "not in paint order: {in_band:?}");
+            for (index, &child) in children.iter().enumerate() {
+                let child = &doc.nodes[child];
+                let layout = child.final_layout();
+                let overflow = *child.scrollable_overflow();
+                let child_top = layout.location.y + (overflow.y0 as f32).min(0.0);
+                let child_bottom = layout.location.y + (overflow.y1 as f32).max(layout.size.height);
+                let paints = child.transform().is_some()
+                    || child.out_of_flow.load(Ordering::Relaxed)
+                    || (child_top <= bottom && child_bottom >= top);
+                assert!(
+                    !paints || in_band.contains(&index),
+                    "child {index} ({child_top}..{child_bottom}) left out of {top}..{bottom}"
+                );
+            }
+        }
+    }
+
     /// The node `id` was hit tested through an index (the test isn't vacuous).
     fn indexed(doc: &BaseDocument, id: NodeId) -> bool {
         doc.nodes[id]
@@ -290,10 +353,12 @@ mod tests {
         });
         assert_same_hits(&doc);
         assert!(indexed(&doc, table), "the table's cells weren't indexed");
+        assert_bands_cover(&doc, table);
         // Scrolled: the index is rebuilt for the new geometry.
         *doc.nodes[scroller].scroll_offset_mut() = crate::Point { x: 0.0, y: 333.0 };
         doc.nodes.bump_geometry_generation();
         assert_same_hits(&doc);
+        assert_bands_cover(&doc, table);
     }
 
     #[test]
@@ -334,6 +399,7 @@ mod tests {
         });
         assert_same_hits(&doc);
         assert!(indexed(&doc, list), "the items weren't indexed");
+        assert_bands_cover(&doc, list);
     }
 
     #[test]
@@ -356,6 +422,7 @@ mod tests {
         });
         assert_same_hits(&doc);
         assert!(indexed(&doc, flex), "the flex items weren't indexed");
+        assert_bands_cover(&doc, flex);
     }
 
     #[test]
@@ -379,6 +446,7 @@ mod tests {
             });
             assert_same_hits(&doc);
             assert!(indexed(&doc, list), "{special}: the list wasn't indexed");
+            assert_bands_cover(&doc, list);
         }
     }
 
@@ -410,8 +478,10 @@ mod tests {
         });
         assert_same_hits(&doc);
         assert!(indexed(&doc, table), "the table's cells weren't indexed");
+        assert_bands_cover(&doc, table);
         *doc.nodes[scroller].scroll_offset_mut() = crate::Point { x: 0.0, y: 200.0 };
         doc.nodes.bump_geometry_generation();
         assert_same_hits(&doc);
+        assert_bands_cover(&doc, table);
     }
 }
