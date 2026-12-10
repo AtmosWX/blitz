@@ -8,6 +8,7 @@ use kurbo::{Affine, Rect};
 use parley::LayoutContext;
 use selectors::Element as _;
 use style::dom::TDocument;
+use style::selector_parser::RestyleDamage;
 
 #[cfg(feature = "parallel-construct")]
 use rayon::prelude::*;
@@ -95,7 +96,7 @@ impl BaseDocument {
         }
 
         // Propagate damage flags (from mutation and restyles) up and down the tree
-        self.propagate_damage_flags(root_node_id);
+        let damage = self.propagate_damage_flags(root_node_id);
         timer.record_time("damage");
 
         // Fix up tree for layout (insert anonymous blocks as necessary, etc)
@@ -112,9 +113,16 @@ impl BaseDocument {
         timer.record_time("pconstruct");
 
         // Next we resolve layout with the data resolved by stlist
-        self.resolve_layout();
+        let layout_changed = self.resolve_layout();
         timer.record_time("layout");
-        self.nodes.bump_geometry_generation();
+        // What's cached per geometry generation (hit testing's child extents, hoisted content's
+        // positions) depends on layout, overflow, transforms and paint order: damage beyond a
+        // repaint, or a layout pass that changed something. A repaint alone (a hover's colour)
+        // keeps it.
+        // (Compared as bits: Blitz's own damage flags are past the ones `RestyleDamage` defines.)
+        if layout_changed || damage.bits() & !RestyleDamage::REPAINT.bits() != 0 {
+            self.nodes.bump_geometry_generation();
+        }
 
         // Resolve transforms
         self.resolve_transforms(root_node_id);
@@ -262,6 +270,17 @@ impl BaseDocument {
 
             let mut damage = doc.nodes[node_id].damage().unwrap_or(ALL_DAMAGE);
             let _flags = doc.nodes[node_id].flags;
+
+            // Nothing to construct in a subtree with no damage (`propagate_damage_flags` stores
+            // the union of a node's and its descendants' damage on it, and skips the same
+            // subtrees). Anonymous boxes are never skipped: damage marking walks the DOM parent
+            // chain, which bypasses them.
+            {
+                let node = &doc.nodes[node_id];
+                if damage.is_empty() && !node.has_damaged_descendants() && !node.is_anonymous() {
+                    return;
+                }
+            }
 
             if damage.intersects(CONSTRUCT_FC | CONSTRUCT_BOX) {
                 //} || flags.contains(NodeFlags::IS_INLINE_ROOT) {
@@ -433,7 +452,9 @@ impl BaseDocument {
     ///
     /// TODO: update taffy to use an associated type instead of slab key
     /// TODO: update taffy to support traited styles so we don't even need to rely on taffy for storage
-    pub fn resolve_layout(&mut self) {
+    /// Returns whether any box's layout may have changed: when no layout algorithm ran and no
+    /// unrounded layout changed, rounding (a walk of the whole tree) is skipped too.
+    pub fn resolve_layout(&mut self) -> bool {
         let size = self.stylist.device().au_viewport_size();
 
         let available_space = taffy::Size {
@@ -456,12 +477,91 @@ impl BaseDocument {
             }
         };
         taffy::compute_root_layout(&mut state, root_element_id, available_space);
+        if !state.layout_changed {
+            return false;
+        }
         #[cfg(feature = "writing-mode")]
         state.physicalise_and_round_layout(root_element_id);
         #[cfg(not(feature = "writing-mode"))]
         taffy::round_layout(&mut state, root_element_id);
+        true
 
         // println!("\n\n");
         // taffy::print_tree(self, root_node_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blitz_traits::shell::{ColorScheme, Viewport};
+    use markup5ever::{QualName, local_name, ns};
+
+    use crate::{Attribute, BaseDocument, DocumentConfig, qual_name};
+
+    fn style(value: &str) -> Attribute {
+        Attribute {
+            name: qual_name!("style"),
+            value: value.to_string(),
+        }
+    }
+
+    /// A body of 100 rows, resolved; returns the document and the fifth row.
+    fn rows() -> (BaseDocument, blitz_traits::node_id::NodeId) {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![style("margin:0")]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        let rows: Vec<_> = (0..100)
+            .map(|_| mutator.create_element(qual_name!("div", html), vec![style("height:10px")]))
+            .collect();
+        mutator.append_children(body, &rows);
+        drop(mutator);
+        doc.resolve(0.0);
+        (doc, rows[4])
+    }
+
+    fn set_style(doc: &mut BaseDocument, node: blitz_traits::node_id::NodeId, value: &str) {
+        let name = QualName::new(None, ns!(), local_name!("style"));
+        doc.mutate().set_attribute(node, name, value);
+    }
+
+    #[test]
+    fn a_repaint_keeps_the_geometry_generation() {
+        let (mut doc, row) = rows();
+        let generation = doc.nodes.geometry_generation();
+        set_style(&mut doc, row, "height:10px;background:red");
+        doc.resolve(0.0);
+        assert_eq!(doc.nodes.geometry_generation(), generation);
+        // Nothing changed at all: the same.
+        doc.resolve(0.0);
+        assert_eq!(doc.nodes.geometry_generation(), generation);
+    }
+
+    #[test]
+    fn a_size_change_is_laid_out_in_a_new_geometry_generation() {
+        let (mut doc, row) = rows();
+        assert_eq!(
+            doc.nodes[row].final_layout().size.height,
+            10.0,
+            "before the change"
+        );
+        let generation = doc.nodes.geometry_generation();
+        let next = doc.nodes[row].final_layout().location.y + 10.0;
+        set_style(&mut doc, row, "height:25px");
+        doc.resolve(0.0);
+        assert_ne!(doc.nodes.geometry_generation(), generation);
+        assert_eq!(doc.nodes[row].final_layout().size.height, 25.0);
+        // The rows after it moved down.
+        let following = doc.nodes[row]
+            .parent
+            .map(|body| doc.nodes[body].children[5])
+            .unwrap();
+        assert_eq!(doc.nodes[following].final_layout().location.y, next + 15.0);
     }
 }

@@ -102,6 +102,9 @@ pub(crate) struct LayoutPassState<'doc> {
     /// size, against which its percentage padding resolves (see `layout::writing_mode`).
     #[cfg(feature = "writing-mode")]
     pub(crate) orthogonal_percent_basis: Option<(crate::NodeId, f32)>,
+    /// A layout algorithm ran (a cache miss) or a box's unrounded layout changed: unless so,
+    /// every final layout is already what rounding would make it.
+    pub(crate) layout_changed: bool,
 }
 
 impl<'doc> LayoutPassState<'doc> {
@@ -139,6 +142,7 @@ impl<'doc> LayoutPassState<'doc> {
             current_align_axis_is_inline: false,
             #[cfg(feature = "writing-mode")]
             orthogonal_percent_basis: None,
+            layout_changed: false,
         }
     }
 }
@@ -672,7 +676,11 @@ impl LayoutPartialTree for LayoutPassState<'_> {
     }
 
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
-        *self.node_from_id_mut(node_id).unrounded_layout_mut() = *layout;
+        let unrounded = self.node_from_id_mut(node_id).unrounded_layout_mut();
+        if *unrounded != *layout {
+            *unrounded = *layout;
+            self.layout_changed = true;
+        }
     }
 
     fn resolve_calc_value(&self, calc_ptr: *const (), parent_size: f32) -> f32 {
@@ -686,6 +694,7 @@ impl LayoutPartialTree for LayoutPassState<'_> {
         inputs: taffy::LayoutInput,
     ) -> taffy::LayoutOutput {
         compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
+            tree.layout_changed = true;
             tree.compute_child_layout_internal(node_id, inputs, None)
         })
     }
