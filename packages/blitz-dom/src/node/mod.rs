@@ -5,6 +5,7 @@ mod attributes;
 mod custom_widget;
 mod edit_history;
 mod element;
+mod hit_index;
 mod node;
 pub(crate) mod scrollbar;
 mod serialize;

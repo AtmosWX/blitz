@@ -124,6 +124,9 @@ pub struct Node {
     /// stacking context on its last (non-skipped) paint-tree build. Replayed
     /// when the subtree is skipped as clean. Empty for stacking-context roots.
     pub sc_contribution_cache: RefCell<ThinVec<HoistedPaintChild>>,
+    /// Where hit testing can find a point among many paint children (see
+    /// [`Node::hit_candidates`]).
+    pub(crate) hit_index: RefCell<Option<super::hit_index::ChildHitIndex>>,
 
     // Flags
     pub flags: NodeFlags,
@@ -425,6 +428,7 @@ impl Node {
             paint_children: RefCell::new(None),
             stacking_context: None,
             sc_contribution_cache: RefCell::new(ThinVec::new()),
+            hit_index: RefCell::new(None),
 
             flags: NodeFlags::empty(),
             out_of_flow: AtomicBool::new(false),
@@ -1580,8 +1584,12 @@ impl Node {
         }
 
         // Call `.hit()` on each child in turn. If any return `Some` then return that value. Else return `Some(self.id).
-        for child_id in self.paint_children.borrow().iter().flatten().rev() {
-            let Some(child) = self.tree().get(*child_id) else {
+        // Only the children that can reach the point: with many laid out top to bottom, those
+        // starting above it, back to the last that reaches down to it.
+        let paint_children = self.paint_children.borrow();
+        let children = paint_children.as_deref().unwrap_or_default();
+        for index in self.hit_candidates(children, y, scale) {
+            let Some(child) = self.tree().get(children[index]) else {
                 continue;
             };
             let child_position = child.taffy_position();
