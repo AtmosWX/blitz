@@ -293,6 +293,11 @@ pub struct BaseDocument {
     /// last [`resolve`](Self::resolve), to be applied (coalesced into a single
     /// device rebuild) at the start of the next resolve.
     pub(crate) pending_device_changes: DeviceChanges,
+    /// Whether any style has resolved viewport units (vw/vh/etc) under some device. A device
+    /// only knows whether styles used them while it was current, and one replaced before the
+    /// next restyle (two viewport changes between resolves) never learns, so the document keeps
+    /// the answer across devices.
+    pub(crate) styles_used_viewport_units: bool,
     /// Strategy for Stylo's style traversal during `resolve`.
     pub(crate) style_threading: StyleThreading,
     /// Whether incremental layout is enabled for this document. When disabled,
@@ -532,6 +537,7 @@ impl BaseDocument {
             viewport,
             media_type,
             pending_device_changes: DeviceChanges::empty(),
+            styles_used_viewport_units: false,
             style_threading: config.style_threading,
             incremental_layout: config.incremental.unwrap_or(true),
             subdocument_depth: config.subdocument_depth,
@@ -2286,7 +2292,8 @@ impl BaseDocument {
 
         let old_device = self.stylist.device();
         let viewport_size_changed = old_device.au_viewport_size() != device.au_viewport_size();
-        let styles_use_viewport_units = old_device.used_viewport_size();
+        self.styles_used_viewport_units |= old_device.used_viewport_size();
+        let styles_use_viewport_units = self.styles_used_viewport_units;
 
         let origins = {
             let guard = &self.guard;

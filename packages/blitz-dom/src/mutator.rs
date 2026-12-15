@@ -1905,6 +1905,30 @@ mod test {
     }
 
     #[test]
+    // A viewport that changes and changes back between resolves (a window removing its
+    // caption) replaces the device without restyling, so that device never sees viewport units
+    // used. Later resizes must still recompute them.
+    fn viewport_units_follow_resizes_after_a_round_trip() {
+        let (mut document, body) = laid_out_document();
+        let sized = element(&mut document, body, "div", "width: 100vw; height: 100vh");
+        document.resolve(0.0);
+        let size = |document: &BaseDocument| {
+            let layout = document.get_node(sized).unwrap().final_layout();
+            (layout.size.width, layout.size.height)
+        };
+        assert_eq!(size(&document), (200.0, 200.0));
+
+        document.set_viewport(Viewport::new(200, 230, 1.0, ColorScheme::Light));
+        document.set_viewport(Viewport::new(200, 200, 1.0, ColorScheme::Light));
+        document.resolve(0.0);
+        assert_eq!(size(&document), (200.0, 200.0));
+
+        document.set_viewport(Viewport::new(150, 120, 1.0, ColorScheme::Light));
+        document.resolve(0.0);
+        assert_eq!(size(&document), (150.0, 120.0));
+    }
+
+    #[test]
     fn media_type_defaults_to_screen() {
         let mut document = BaseDocument::new(DocumentConfig::default());
         assert_eq!(*document.media_type(), MediaType::screen());
