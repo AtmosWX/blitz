@@ -753,10 +753,17 @@ impl taffy::CacheTree for LayoutPassState<'_> {
         node_id: NodeId,
         inputs: &taffy::LayoutInput,
     ) -> Option<taffy::LayoutOutput> {
-        self.node_from_id_mut(node_id)
-            .try_layout_data_mut()?
-            .cache
-            .get(inputs)
+        let node = self.node_from_id_mut(node_id);
+        // An inline root's cached final layout is stale once a sizing run has rebroken its lines.
+        if inputs.run_mode == RunMode::PerformLayout
+            && node
+                .element_data()
+                .and_then(|element| element.inline_layout_data.as_deref())
+                .is_some_and(|text| !text.final_lines)
+        {
+            return None;
+        }
+        node.try_layout_data_mut()?.cache.get(inputs)
     }
 
     #[inline]

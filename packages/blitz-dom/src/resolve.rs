@@ -531,6 +531,127 @@ mod tests {
         doc.mutate().set_attribute(node, name, value);
     }
 
+    fn lines(doc: &BaseDocument, node: blitz_traits::node_id::NodeId) -> usize {
+        doc.nodes[node]
+            .element_data()
+            .and_then(|element| element.inline_layout_data.as_ref())
+            .map_or(0, |text| text.layout.len())
+    }
+
+    /// Undoing a change to the button lays the column out again without its text: the cached
+    /// layouts must not keep the lines a min-content measurement broke them into.
+    #[test]
+    fn relayouts_keep_centered_text_on_its_lines() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(832, 554, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(
+            qual_name!("body", html),
+            vec![style(
+                "margin:0;display:flex;flex-direction:column;height:554px",
+            )],
+        );
+        let frame = mutator.create_element(
+            qual_name!("div", html),
+            vec![style(
+                "flex:1 1 auto;display:flex;min-height:0;padding:12px",
+            )],
+        );
+        let page = mutator.create_element(
+            qual_name!("div", html),
+            vec![style(
+                "flex:1 1 auto;display:flex;flex-direction:column;min-width:0;min-height:0",
+            )],
+        );
+        let inspect = mutator.create_element(
+            qual_name!("div", html),
+            vec![style(
+                "position:relative;flex:1 1 auto;display:flex;min-width:0;min-height:0",
+            )],
+        );
+        let column = mutator.create_element(
+            qual_name!("div", html),
+            vec![style(
+                "flex:1 1 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px",
+            )],
+        );
+        let icon = mutator.create_element(qual_name!("span", html), vec![style("font-size:40px")]);
+        let icon_text = mutator.create_text_node("folder_open");
+        mutator.append_children(icon, &[icon_text]);
+        let title = mutator.create_element(
+            qual_name!("span", html),
+            vec![style("font-size:18px;font-weight:600")],
+        );
+        let title_text = mutator.create_text_node("Open files");
+        mutator.append_children(title, &[title_text]);
+        let note = mutator.create_element(
+            qual_name!("span", html),
+            vec![style("margin-bottom:6px;font-size:13px")],
+        );
+        let note_text = mutator.create_text_node(
+            "NEXRAD Level 2 or Level 3, GOES ABI, or NWS alert text. Drop them here or browse.",
+        );
+        mutator.append_children(note, &[note_text]);
+        let button = mutator.create_element(
+            qual_name!("button", html),
+            vec![style(
+                "display:inline-flex;flex:none;align-items:center;gap:4px;padding:7px 11px",
+            )],
+        );
+        let button_text = mutator.create_text_node("Browse files");
+        mutator.append_children(button, &[button_text]);
+        mutator.append_children(column, &[icon, title, note, button]);
+        mutator.append_children(inspect, &[column]);
+        mutator.append_children(page, &[inspect]);
+        mutator.append_children(frame, &[page]);
+        mutator.append_children(body, &[frame]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+        doc.resolve(0.0);
+        assert_eq!((lines(&doc, title), lines(&doc, note)), (1, 1), "at first");
+
+        let changes = [
+            (
+                button,
+                "display:inline-flex;flex:none;align-items:center;gap:4px;padding:7px 12px",
+            ),
+            (
+                button,
+                "display:inline-flex;flex:none;align-items:center;gap:4px;padding:7px 11px",
+            ),
+            (
+                column,
+                "flex:1 1 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:11px;padding:24px",
+            ),
+            (
+                inspect,
+                "position:relative;flex:1 1 auto;display:flex;min-width:0;min-height:0;padding:1px",
+            ),
+            (
+                page,
+                "flex:1 1 auto;display:flex;flex-direction:column;min-width:0;min-height:0;padding:1px",
+            ),
+            (
+                frame,
+                "flex:1 1 auto;display:flex;min-height:0;padding:13px",
+            ),
+        ];
+        for (index, (node, value)) in changes.into_iter().enumerate() {
+            set_style(&mut doc, node, value);
+            doc.resolve(0.0);
+            assert_eq!(
+                (lines(&doc, title), lines(&doc, note)),
+                (1, 1),
+                "after change {index}"
+            );
+        }
+    }
+
     #[test]
     fn a_repaint_keeps_the_geometry_generation() {
         let (mut doc, row) = rows();

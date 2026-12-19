@@ -38,6 +38,9 @@ pub struct TextLayout {
     /// `final_layout`. Paint draws text from the unrounded origin so that it keeps its sub-pixel
     /// position while box edges stay snapped. Set by the `writing-mode` layout pass; zero otherwise.
     pub content_box_subpixel_offset: taffy::Point<f32>,
+    /// Whether the lines were last broken by a `RunMode::PerformLayout` run. A sizing run breaks
+    /// them at whatever width it measures, so a cached final layout no longer matches them.
+    pub final_lines: bool,
 }
 
 impl TextLayout {
