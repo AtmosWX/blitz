@@ -114,6 +114,9 @@ impl BaseDocument {
 
         // Next we resolve layout with the data resolved by stlist
         let layout_changed = self.resolve_layout();
+        if layout_changed {
+            self.clamp_scroll_offsets();
+        }
         timer.record_time("layout");
         // What's cached per geometry generation (hit testing's child extents, hoisted content's
         // positions) depends on layout, overflow, transforms and paint order: damage beyond a
@@ -536,6 +539,38 @@ mod tests {
             .element_data()
             .and_then(|element| element.inline_layout_data.as_ref())
             .map_or(0, |text| text.layout.len())
+    }
+
+    #[test]
+    fn shrinking_content_pulls_its_scroll_back_in_range() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![style("margin:0")]);
+        let panel = mutator.create_element(
+            qual_name!("div", html),
+            vec![style("height:100px;overflow-y:auto")],
+        );
+        let content = mutator.create_element(qual_name!("div", html), vec![style("height:1000px")]);
+        mutator.append_children(panel, &[content]);
+        mutator.append_children(body, &[panel]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+        doc.resolve(0.0);
+
+        doc.scroll_to(panel, 0.0, 800.0, crate::ScrollBehavior::Instant);
+        assert_eq!(doc.scroll_offset_of(panel).y, 800.0);
+        set_style(&mut doc, content, "height:300px");
+        doc.resolve(0.0);
+        assert_eq!(doc.scroll_offset_of(panel).y, 200.0, "to the new end");
+        set_style(&mut doc, content, "height:50px");
+        doc.resolve(0.0);
+        assert_eq!(doc.scroll_offset_of(panel).y, 0.0, "nothing left to scroll");
     }
 
     /// Undoing a change to the button lays the column out again without its text: the cached

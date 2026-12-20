@@ -52,8 +52,8 @@ pub(crate) enum ScrollAmount {
 pub(crate) enum ScrollOverflow {
     /// Discard it: the scroll affects exactly one scroller.
     Clamp,
-    /// Transfer it to the next scroller in the scroll chain (the parent node, and eventually
-    /// the viewport).
+    /// Pass it up the chain (the parent node, and eventually the viewport) until it reaches a
+    /// scroller with a range on that axis, which keeps it even at its end.
     Chain,
 }
 
@@ -176,11 +176,19 @@ impl BaseDocument {
 
         let has_changed = self.write_scroll_offset(target, end, dispatch_event);
 
-        // Transfer the delta the target could not consume to the next scroller in the chain.
+        // Pass on the delta along axes the target cannot scroll at all.
         if request.overflow == ScrollOverflow::Chain {
             let remainder = Point {
-                x: unclamped.x - end.x,
-                y: unclamped.y - end.y,
+                x: if max.x > min.x {
+                    0.0
+                } else {
+                    unclamped.x - end.x
+                },
+                y: if max.y > min.y {
+                    0.0
+                } else {
+                    unclamped.y - end.y
+                },
             };
             if remainder != Point::ZERO {
                 if let Some(next) = self.next_scroller_in_chain(target) {
@@ -233,12 +241,19 @@ impl BaseDocument {
         // `TextInputData::scroll_by` takes (and returns the unconsumed part of) a delta in
         // the opposite direction to a scroll offset.
         let mut remainder = delta;
+        let scrolls = input.max_scroll_offset(content_box_width, content_box_height) > 0.0;
         if input.is_multiline {
             remainder.y =
                 -(input.scroll_by(-delta.y as f32, content_box_width, content_box_height) as f64);
+            if scrolls {
+                remainder.y = 0.0;
+            }
         } else {
             remainder.x =
                 -(input.scroll_by(-delta.x as f32, content_box_width, content_box_height) as f64);
+            if scrolls {
+                remainder.x = 0.0;
+            }
         }
 
         let has_changed = remainder != delta;
@@ -430,6 +445,43 @@ impl BaseDocument {
     }
 
     /// A node's current scroll offset (the viewport's, for the root element).
+    pub(crate) fn clamp_scroll_offsets(&mut self) {
+        let clamp = |(offset, min, max): (Point<f64>, Point<f64>, Point<f64>)| {
+            let clamped = Point {
+                x: offset.x.clamp(min.x, max.x.max(min.x)),
+                y: offset.y.clamp(min.y, max.y.max(min.y)),
+            };
+            (clamped != offset).then_some(clamped)
+        };
+        let scrolled: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.is_element() && *node.scroll_offset() != Point::ZERO)
+            .map(|(node_id, _)| node_id)
+            .collect();
+        let mut changed = false;
+        for node_id in scrolled {
+            let target = ScrollTarget::Node(node_id);
+            if self.canonical_scroll_target(target) != target {
+                continue;
+            }
+            if let Some(clamped) = clamp(self.scroll_state(target, true)) {
+                *self.nodes[node_id].scroll_offset_mut() = clamped;
+                changed = true;
+            }
+        }
+        if self.viewport_scroll() != Point::ZERO
+            && let Some(clamped) = clamp(self.scroll_state(ScrollTarget::Viewport, true))
+        {
+            self.set_viewport_scroll(clamped);
+            changed = true;
+        }
+        if changed {
+            self.nodes.bump_geometry_generation();
+            self.shell_provider.request_redraw();
+        }
+    }
+
     pub(crate) fn scroll_offset_of(&self, node_id: NodeId) -> Point<f64> {
         self.scroll_state(ScrollTarget::Node(node_id), false).0
     }

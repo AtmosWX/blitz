@@ -1927,8 +1927,35 @@ mod test {
     }
 
     #[test]
+    // A wheel stays with the first scroller that can move on its axis, even at that scroller's
+    // end; boxes that cannot scroll pass it on.
+    fn wheeling_past_a_scrollers_end_does_not_scroll_its_ancestors() {
+        let (mut document, body) = laid_out_document();
+        let panel = element(
+            &mut document,
+            body,
+            "div",
+            "height: 100px; overflow-y: auto",
+        );
+        element(&mut document, panel, "div", "height: 1000px");
+        let below = element(&mut document, body, "div", "height: 2000px");
+        document.resolve(0.0);
+
+        document.scroll_chain_by(Some(panel), 0.0, -5000.0, &mut |_| {});
+        assert_eq!(document.scroll_offset_of(panel).y, 900.0);
+        assert_eq!(document.viewport_scroll().y, 0.0, "the page stays put");
+
+        document.scroll_chain_by(Some(below), 0.0, -300.0, &mut |_| {});
+        assert_eq!(
+            document.viewport_scroll().y,
+            300.0,
+            "content that cannot scroll passes it on"
+        );
+    }
+
+    #[test]
     // Dragging a scroller's thumb past the end of its range scrolls nothing else: the thumb
-    // belongs to that scroller, unlike a wheel, whose leftover delta chains to ancestors.
+    // belongs to that scroller.
     fn dragging_a_scrollbar_past_its_end_does_not_scroll_ancestors() {
         let (mut document, panel) = scrollable_panel_on_scrollable_page();
         document.scroll_viewport_by(0.0, -300.0);
