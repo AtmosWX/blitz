@@ -281,16 +281,26 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
         return doc.scroll_node_to_on_axis(node_id, axis, offset, &mut dispatch_event);
     }
 
-    let Some(hit) = doc.hit(x, y) else {
-        return changed;
-    };
+    let hit = doc.hit(x, y);
 
-    if changed {
+    if changed && let Some(hit) = &hit {
         dispatch_event(DomEvent::new(
             hit.node_id,
             DomEventData::MouseEnter(event.clone()),
         ));
     }
+
+    if buttons != MouseEventButtons::None
+        && let Some(input) = doc.mousedown_node_id
+        && is_text_input(doc, input)
+    {
+        let origin = doc.nodes[input].absolute_position(0.0, 0.0);
+        return extend_input_selection(doc, input, x - origin.x, y - origin.y) || changed;
+    }
+
+    let Some(hit) = hit else {
+        return changed;
+    };
 
     // `target` is the event's canonicalized target (never a layout-generated
     // node), while the hit may be an anonymous block (e.g. bare text wrapped
@@ -300,62 +310,15 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
         return changed;
     }
 
-    let node = &mut doc.nodes[target];
-    let Some(el) = node.data.downcast_element_mut() else {
-        // Handle text selection extension for non-element nodes
-        if buttons != MouseEventButtons::None
-            && doc.drag_mode == DragMode::Selecting
-            && doc.extend_text_selection_to_point(x, y)
-        {
-            changed = true;
-        }
-        return changed;
-    };
-
-    let disabled = el.attr(local_name!("disabled")).is_some();
-    if disabled {
+    let skipped = doc.nodes[target].data.downcast_element().is_some_and(|el| {
+        matches!(el.special_data, SpecialElementData::TextInput(_))
+            || el.attr(local_name!("disabled")).is_some()
+    });
+    if skipped {
         return changed;
     }
 
-    let final_layout = el.layout_data().final_layout;
-    if let SpecialElementData::TextInput(ref mut text_input_data) = el.special_data {
-        if buttons == MouseEventButtons::None {
-            return changed;
-        }
-
-        let mut content_box_offset = taffy::Point {
-            x: final_layout.padding.left + final_layout.border.left,
-            y: final_layout.padding.top + final_layout.border.top,
-        };
-        if !text_input_data.is_multiline {
-            let layout = text_input_data.editor.try_layout().unwrap();
-            let content_box_height = final_layout.content_box_height();
-            let input_height = layout.height() / layout.scale();
-            let y_offset = ((content_box_height - input_height) / 2.0).max(0.0);
-
-            content_box_offset.y += y_offset;
-        }
-
-        // Account for the input's scroll offset (stored in CSS pixels, scaled here to device
-        // pixels) when mapping the pointer location into the text content's coordinate space.
-        let scroll_offset = text_input_data.scroll_offset as f64 * doc.viewport.scale_f64();
-        let (scroll_x, scroll_y) = if text_input_data.is_multiline {
-            (0.0, scroll_offset)
-        } else {
-            (scroll_offset, 0.0)
-        };
-
-        let x = (hit.x - content_box_offset.x) as f64 * doc.viewport.scale_f64() + scroll_x;
-        let y = (hit.y - content_box_offset.y) as f64 * doc.viewport.scale_f64() + scroll_y;
-
-        text_input_data
-            .editor
-            .driver(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx)
-            .extend_selection_to_point(x as f32, y as f32);
-
-        changed = true;
-    } else if event.is_mouse()
-        && buttons != MouseEventButtons::None
+    if buttons != MouseEventButtons::None
         && doc.drag_mode == DragMode::Selecting
         && doc.extend_text_selection_to_point(x, y)
     {
@@ -363,6 +326,60 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
     }
 
     changed
+}
+
+fn is_text_input(doc: &BaseDocument, node_id: NodeId) -> bool {
+    doc.nodes[node_id]
+        .data
+        .downcast_element()
+        .is_some_and(|el| matches!(el.special_data, SpecialElementData::TextInput(_)))
+}
+
+fn extend_input_selection(doc: &mut BaseDocument, input: NodeId, x: f32, y: f32) -> bool {
+    let scale = doc.viewport.scale_f64();
+    let node = &mut doc.nodes[input];
+    let Some(el) = node.data.downcast_element_mut() else {
+        return false;
+    };
+    if el.attr(local_name!("disabled")).is_some() {
+        return false;
+    }
+    let final_layout = el.layout_data().final_layout;
+    let SpecialElementData::TextInput(ref mut text_input_data) = el.special_data else {
+        return false;
+    };
+
+    let mut content_box_offset = taffy::Point {
+        x: final_layout.padding.left + final_layout.border.left,
+        y: final_layout.padding.top + final_layout.border.top,
+    };
+    if !text_input_data.is_multiline {
+        let layout = text_input_data.editor.try_layout().unwrap();
+        let content_box_height = final_layout.content_box_height();
+        let input_height = layout.height() / layout.scale();
+        let y_offset = ((content_box_height - input_height) / 2.0).max(0.0);
+
+        content_box_offset.y += y_offset;
+    }
+
+    // Account for the input's scroll offset (stored in CSS pixels, scaled here to device
+    // pixels) when mapping the pointer location into the text content's coordinate space.
+    let scroll_offset = text_input_data.scroll_offset as f64 * scale;
+    let (scroll_x, scroll_y) = if text_input_data.is_multiline {
+        (0.0, scroll_offset)
+    } else {
+        (scroll_offset, 0.0)
+    };
+
+    let x = (x - content_box_offset.x) as f64 * scale + scroll_x;
+    let y = (y - content_box_offset.y) as f64 * scale + scroll_y;
+
+    text_input_data
+        .editor
+        .driver(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx)
+        .extend_selection_to_point(x as f32, y as f32);
+
+    true
 }
 
 pub(crate) fn handle_pointerdown(

@@ -1801,6 +1801,83 @@ mod test {
         ));
     }
 
+    fn pointer(document: &mut BaseDocument, kind: &str, x: f32, buttons: bool) {
+        use blitz_traits::events::{
+            BlitzPointerEvent, BlitzPointerId, MouseEventButton, MouseEventButtons, PointerCoords,
+            PointerDetails, UiEvent,
+        };
+
+        use crate::{EventDriver, NoopEventHandler};
+
+        let event = BlitzPointerEvent {
+            id: BlitzPointerId::Mouse,
+            is_primary: true,
+            coords: PointerCoords {
+                screen_x: x,
+                screen_y: 10.0,
+                client_x: x,
+                client_y: 10.0,
+                page_x: x,
+                page_y: 10.0,
+            },
+            button: MouseEventButton::Main,
+            buttons: if buttons {
+                MouseEventButtons::Primary
+            } else {
+                MouseEventButtons::None
+            },
+            mods: Default::default(),
+            details: PointerDetails::default(),
+            element: Default::default(),
+            active_pointers: Default::default(),
+        };
+        let event = match kind {
+            "down" => UiEvent::PointerDown(event),
+            _ => UiEvent::PointerMove(event),
+        };
+        EventDriver::new(document, NoopEventHandler).handle_ui_event(event);
+    }
+
+    #[test]
+    // Like a native field, a selection begun in an input follows the pointer past its edges.
+    fn dragging_out_of_a_text_input_keeps_selecting_its_text() {
+        let (mut document, body) = laid_out_document();
+        let input = {
+            let mut mutator = document.mutate();
+            let attrs = vec![
+                Attribute {
+                    name: qual_name!("style"),
+                    value: "width: 60px; height: 20px; padding: 0; border: 0".into(),
+                },
+                Attribute {
+                    name: qual_name!("value"),
+                    value: "some text that is longer than its field".into(),
+                },
+            ];
+            let id = mutator.create_element(html_name("input"), attrs);
+            mutator.append_children(body, &[id]);
+            id
+        };
+        document.resolve(0.0);
+
+        pointer(&mut document, "move", 2.0, false);
+        pointer(&mut document, "down", 2.0, true);
+        pointer(&mut document, "move", 10.0, true);
+        pointer(&mut document, "move", 180.0, true);
+
+        let selected = match &document.nodes[input].element_data().unwrap().special_data {
+            crate::node::SpecialElementData::TextInput(data) => {
+                data.editor.selected_text().map(str::to_owned)
+            }
+            _ => None,
+        };
+        let selected = selected.unwrap_or_default();
+        assert!(
+            selected.len() > "some text".len(),
+            "the selection should follow the pointer outside the input, got {selected:?}"
+        );
+    }
+
     /// A 100px-tall panel of 1000px content above 2000px of page.
     fn scrollable_panel_on_scrollable_page() -> (BaseDocument, NodeId) {
         let (mut document, body) = laid_out_document();
