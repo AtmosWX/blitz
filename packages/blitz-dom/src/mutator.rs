@@ -1801,7 +1801,7 @@ mod test {
         ));
     }
 
-    fn pointer(document: &mut BaseDocument, kind: &str, x: f32, buttons: bool) {
+    fn pointer(document: &mut BaseDocument, kind: &str, x: f32, y: f32, buttons: bool) {
         use blitz_traits::events::{
             BlitzPointerEvent, BlitzPointerId, MouseEventButton, MouseEventButtons, PointerCoords,
             PointerDetails, UiEvent,
@@ -1814,11 +1814,11 @@ mod test {
             is_primary: true,
             coords: PointerCoords {
                 screen_x: x,
-                screen_y: 10.0,
+                screen_y: y,
                 client_x: x,
-                client_y: 10.0,
+                client_y: y,
                 page_x: x,
-                page_y: 10.0,
+                page_y: y,
             },
             button: MouseEventButton::Main,
             buttons: if buttons {
@@ -1860,10 +1860,10 @@ mod test {
         };
         document.resolve(0.0);
 
-        pointer(&mut document, "move", 2.0, false);
-        pointer(&mut document, "down", 2.0, true);
-        pointer(&mut document, "move", 10.0, true);
-        pointer(&mut document, "move", 180.0, true);
+        pointer(&mut document, "move", 2.0, 10.0, false);
+        pointer(&mut document, "down", 2.0, 10.0, true);
+        pointer(&mut document, "move", 10.0, 10.0, true);
+        pointer(&mut document, "move", 180.0, 10.0, true);
 
         let selected = match &document.nodes[input].element_data().unwrap().special_data {
             crate::node::SpecialElementData::TextInput(data) => {
@@ -1875,6 +1875,39 @@ mod test {
         assert!(
             selected.len() > "some text".len(),
             "the selection should follow the pointer outside the input, got {selected:?}"
+        );
+    }
+
+    #[test]
+    // A text selection keeps following the pointer over space with no text, and past the window.
+    fn dragging_off_text_keeps_selecting_it() {
+        let (mut document, body) = laid_out_document();
+        let paragraph = element(&mut document, body, "p", "margin: 0; width: 120px");
+        let text = "Selectable text that wraps onto a few lines in its box";
+        {
+            let mut mutator = document.mutate();
+            let id = mutator.create_text_node(text);
+            mutator.append_children(paragraph, &[id]);
+        }
+        document.resolve(0.0);
+
+        let selected = |document: &BaseDocument| {
+            document
+                .get_text_selection_ranges()
+                .first()
+                .map_or(0, |&(_, start, end)| end - start)
+        };
+        pointer(&mut document, "move", 2.0, 5.0, false);
+        pointer(&mut document, "down", 2.0, 5.0, true);
+        pointer(&mut document, "move", 20.0, 5.0, true);
+        pointer(&mut document, "move", 190.0, 190.0, true);
+        assert_eq!(selected(&document), text.len(), "below the text, all of it");
+        pointer(&mut document, "move", 60.0, 5.0, true);
+        pointer(&mut document, "move", 900.0, 900.0, true);
+        assert_eq!(
+            selected(&document),
+            text.len(),
+            "outside the window, all of it"
         );
     }
 

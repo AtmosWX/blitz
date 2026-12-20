@@ -298,31 +298,17 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
         return extend_input_selection(doc, input, x - origin.x, y - origin.y) || changed;
     }
 
-    let Some(hit) = hit else {
-        return changed;
-    };
-
-    // `target` is the event's canonicalized target (never a layout-generated
-    // node), while the hit may be an anonymous block (e.g. bare text wrapped
-    // in an anonymous box). Compare against the hit's canonical DOM ancestor
-    // so selection drags keep working over anonymous blocks.
-    if doc.nearest_non_anonymous_ancestor(hit.node_id) != Some(target) {
-        return changed;
-    }
-
-    let skipped = doc.nodes[target].data.downcast_element().is_some_and(|el| {
-        matches!(el.special_data, SpecialElementData::TextInput(_))
-            || el.attr(local_name!("disabled")).is_some()
-    });
-    if skipped {
-        return changed;
-    }
-
-    if buttons != MouseEventButtons::None
-        && doc.drag_mode == DragMode::Selecting
-        && doc.extend_text_selection_to_point(x, y)
-    {
-        changed = true;
+    if buttons != MouseEventButtons::None && doc.drag_mode == DragMode::Selecting {
+        let over_field = hit
+            .and_then(|hit| doc.nearest_non_anonymous_ancestor(hit.node_id))
+            .and_then(|id| doc.nodes[id].data.downcast_element())
+            .is_some_and(|el| {
+                matches!(el.special_data, SpecialElementData::TextInput(_))
+                    || el.attr(local_name!("disabled")).is_some()
+            });
+        if !over_field && doc.extend_text_selection_to_point(x, y) {
+            changed = true;
+        }
     }
 
     changed

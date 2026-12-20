@@ -2682,6 +2682,17 @@ impl BaseDocument {
         Some((inline_root.id, byte_offset))
     }
 
+    fn nearest_focus_position(&self, x: f32, y: f32) -> Option<(NodeId, usize)> {
+        let lookup = |parent_id, idx| self.find_anonymous_block_by_index(parent_id, idx);
+        let root = self.text_selection.focus.resolve_node_id(lookup)?;
+        let node = self.get_node(root)?;
+        let origin = node.absolute_position(0.0, 0.0);
+        let layout = node.final_layout();
+        let x = x - origin.x - layout.padding.left - layout.border.left;
+        let y = y - origin.y - layout.padding.top - layout.border.top;
+        Some((root, node.text_offset_at_point(x, y)?))
+    }
+
     /// Set the text selection range (creates a new selection from anchor to focus)
     pub fn set_text_selection(
         &mut self,
@@ -2768,7 +2779,10 @@ impl BaseDocument {
             return false;
         }
 
-        if let Some((node, offset)) = self.find_text_position(x, y) {
+        let found = self
+            .find_text_position(x, y)
+            .or_else(|| self.nearest_focus_position(x, y));
+        if let Some((node, offset)) = found {
             self.update_selection_focus(node, offset);
             self.shell_provider.request_redraw();
             true
