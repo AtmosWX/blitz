@@ -329,6 +329,16 @@ impl DocumentMutator<'_> {
             element.flush_open_state();
         }
 
+        if name.local == local_name!("type") {
+            if let Some(input_data) = element.text_input_data_mut() {
+                input_data.set_masked(
+                    &mut self.doc.font_ctx.lock().unwrap(),
+                    &mut self.doc.layout_ctx,
+                    value == "password" && !input_data.is_multiline,
+                );
+            }
+        }
+
         let tag = &element.name.local;
         let attr = &name.local;
 
@@ -460,6 +470,16 @@ impl DocumentMutator<'_> {
 
         if name.local == local_name!("open") {
             element.flush_open_state();
+        }
+
+        if name.local == local_name!("type") {
+            if let Some(input_data) = element.text_input_data_mut() {
+                input_data.set_masked(
+                    &mut self.doc.font_ctx.lock().unwrap(),
+                    &mut self.doc.layout_ctx,
+                    false,
+                );
+            }
         }
 
         // Update text input value

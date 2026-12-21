@@ -4,7 +4,7 @@ use blitz_traits::{
     shell::ShellProvider,
 };
 use keyboard_types::{Key, Modifiers, NamedKey};
-use parley::{ContentWidths, FontContext, LayoutContext};
+use parley::{ContentWidths, FontContext, LayoutContext, PlainEditor};
 
 use super::edit_history::{EditHistory, EditKind, Snapshot};
 use crate::util::ACTION_MOD;
@@ -69,8 +69,46 @@ pub enum GeneratedTextInputEvent {
     Submit,
 }
 
+/// What a password input shows for each character of its value.
+const MASK: char = '\u{2022}';
+
+fn mask(value: &str) -> String {
+    value.chars().map(|_| MASK).collect()
+}
+
+/// The byte offset of character `n` of `text`, or its end.
+fn char_offset(text: &str, n: usize) -> usize {
+    text.char_indices().nth(n).map_or(text.len(), |(at, _)| at)
+}
+
+/// The line-wide form of a word command: a password is one word, so where the words in it end
+/// can't be found by moving through them.
+fn without_words(command: &str) -> &str {
+    match command {
+        "deleteWordBackward:" => "deleteToBeginningOfLine:",
+        "deleteWordForward:" => "deleteToEndOfLine:",
+        "moveWordBackward:" | "moveWordLeft:" => "moveToBeginningOfLine:",
+        "moveWordForward:" | "moveWordRight:" => "moveToEndOfLine:",
+        "moveWordBackwardAndModifySelection:" | "moveWordLeftAndModifySelection:" => {
+            "moveToBeginningOfLineAndModifySelection:"
+        }
+        "moveWordForwardAndModifySelection:" | "moveWordRightAndModifySelection:" => {
+            "moveToEndOfLineAndModifySelection:"
+        }
+        _ => command,
+    }
+}
+
+fn value_in<'a>(secret: &'a Option<String>, editor: &'a PlainEditor<TextBrush>) -> &'a str {
+    match secret {
+        Some(secret) => secret,
+        None => editor.raw_text(),
+    }
+}
+
 pub struct TextInputData {
-    /// A parley TextEditor instance
+    /// The text on screen, which for a password input is only its mask: read what was typed
+    /// with [`Self::value`].
     pub editor: Box<parley::PlainEditor<TextBrush>>,
     /// Whether the input is a singleline or multiline input
     pub is_multiline: bool,
@@ -90,6 +128,9 @@ pub struct TextInputData {
     /// The `placeholder` attribute laid out in the `::placeholder` style, painted while the
     /// input is empty.
     pub placeholder: Option<Box<PlaceholderText>>,
+    /// A password input's value, kept out of the editor so that nothing that paints, copies or
+    /// describes the editor's text can give it away.
+    secret: Option<String>,
 }
 
 /// An input's placeholder text and the colour it is painted in.
@@ -159,7 +200,86 @@ impl TextInputData {
             content_box_subpixel_offset: taffy::Point::ZERO,
             history: EditHistory::default(),
             placeholder: None,
+            secret: None,
         }
+    }
+
+    /// The input's value, including any IME composition in progress.
+    pub fn value(&self) -> &str {
+        value_in(&self.secret, &self.editor)
+    }
+
+    /// Whether the input shows a mask in place of its value.
+    pub fn is_masked(&self) -> bool {
+        self.secret.is_some()
+    }
+
+    /// Masks the value or shows it, keeping the selection.
+    pub(crate) fn set_masked(
+        &mut self,
+        font_ctx: &mut FontContext,
+        layout_ctx: &mut LayoutContext<TextBrush>,
+        masked: bool,
+    ) {
+        if masked == self.is_masked() {
+            return;
+        }
+        self.editor.driver(font_ctx, layout_ctx).clear_compose();
+        let shown = self.editor.raw_text();
+        let selection = self.editor.raw_selection();
+        let [anchor, focus] = [selection.anchor(), selection.focus()]
+            .map(|cursor| shown[..cursor.index()].chars().count());
+        let value = self.value().to_owned();
+        self.secret = masked.then(String::new);
+        // The history's selections are places in the text that was shown.
+        self.history.clear();
+        self.show(&value);
+        let shown = self.editor.raw_text();
+        let (anchor, focus) = (char_offset(shown, anchor), char_offset(shown, focus));
+        self.editor
+            .driver(font_ctx, layout_ctx)
+            .select_byte_range(anchor, focus);
+    }
+
+    /// Makes `value` the input's value and shows it, or its mask.
+    pub(crate) fn show(&mut self, value: &str) {
+        match &mut self.secret {
+            Some(secret) => {
+                *secret = value.to_owned();
+                self.editor.set_text(&mask(value));
+            }
+            None => self.editor.set_text(value),
+        }
+    }
+
+    /// Takes what an edit put in a password input's editor into its value, and masks it.
+    ///
+    /// An edit leaves the caret where the text it kept from after the selection begins, so what
+    /// lies between the kept text on either side is what it inserted.
+    fn mask_edit(
+        &mut self,
+        font_ctx: &mut FontContext,
+        layout_ctx: &mut LayoutContext<TextBrush>,
+        before: &Snapshot,
+    ) {
+        let Some(secret) = &self.secret else {
+            return;
+        };
+        let shown = self.editor.raw_text();
+        let caret = self.editor.raw_selection().focus().index();
+        let start = before.selection.text_range().start.min(caret);
+        let kept_before = shown[..start].chars().count();
+        let kept_after = shown[caret..].chars().count();
+        let resumes = secret.chars().count() - kept_after;
+        let value = [
+            &secret[..char_offset(secret, kept_before)],
+            &shown[start..caret],
+            &secret[char_offset(secret, resumes)..],
+        ]
+        .concat();
+        let caret = shown[..caret].chars().count() * MASK.len_utf8();
+        self.show(&value);
+        self.editor.driver(font_ctx, layout_ctx).move_to_byte(caret);
     }
 
     pub fn set_text(
@@ -168,9 +288,13 @@ impl TextInputData {
         layout_ctx: &mut LayoutContext<TextBrush>,
         text: &str,
     ) {
-        if self.editor.text() != text {
+        let unchanged = match &self.secret {
+            Some(secret) => secret == text,
+            None => self.editor.text() == text,
+        };
+        if !unchanged {
             self.history.clear();
-            self.editor.set_text(text);
+            self.show(text);
             self.editor.driver(font_ctx, layout_ctx).refresh_layout();
         }
     }
@@ -292,12 +416,12 @@ impl TextInputData {
         if self.editor.is_composing() {
             return None;
         }
-        let text = self.editor.raw_text();
+        let text = value_in(&self.secret, &self.editor);
         let (text, selection) = match redo {
             true => self.history.redo(text),
             false => self.history.undo(text),
         }?;
-        self.editor.set_text(&text);
+        self.show(&text);
         self.editor
             .driver(font_ctx, layout_ctx)
             .set_selection(selection);
@@ -306,7 +430,7 @@ impl TextInputData {
 
     fn snapshot(&self) -> Snapshot {
         Snapshot {
-            text: self.editor.raw_text().to_owned(),
+            text: self.value().to_owned(),
             selection: *self.editor.raw_selection(),
         }
     }
@@ -315,17 +439,19 @@ impl TextInputData {
     /// changed the text, the end of a run of typing if it moved the caret.
     fn record(
         &mut self,
+        font_ctx: &mut FontContext,
+        layout_ctx: &mut LayoutContext<TextBrush>,
         kind: EditKind,
         before: Snapshot,
         generated: Option<GeneratedTextInputEvent>,
     ) -> Option<GeneratedTextInputEvent> {
         match generated {
-            Some(GeneratedTextInputEvent::Input) => self.history.record(
-                kind,
-                before,
-                self.editor.raw_text(),
-                *self.editor.raw_selection(),
-            ),
+            Some(GeneratedTextInputEvent::Input) => {
+                self.mask_edit(font_ctx, layout_ctx, &before);
+                let text = value_in(&self.secret, &self.editor);
+                self.history
+                    .record(kind, before, text, *self.editor.raw_selection());
+            }
             Some(GeneratedTextInputEvent::Select) => self.history.close(),
             _ => {}
         }
@@ -365,7 +491,7 @@ impl TextInputData {
         };
         let before = self.snapshot();
         let generated = self.keypress(font_ctx, layout_ctx, shell_provider, event);
-        self.record(kind, before, generated)
+        self.record(font_ctx, layout_ctx, kind, before, generated)
     }
 
     fn keypress(
@@ -384,10 +510,38 @@ impl TextInputData {
         let shift = mods.contains(Modifiers::SHIFT);
         let action_mod = mods.contains(ACTION_MOD);
 
+        let masked = self.is_masked();
+        if masked && action_mod {
+            let command = match (&event.key, shift) {
+                (Key::Named(NamedKey::ArrowLeft), false) => Some("moveWordLeft:"),
+                (Key::Named(NamedKey::ArrowLeft), true) => Some("moveWordLeftAndModifySelection:"),
+                (Key::Named(NamedKey::ArrowRight), false) => Some("moveWordRight:"),
+                (Key::Named(NamedKey::ArrowRight), true) => {
+                    Some("moveWordRightAndModifySelection:")
+                }
+                (Key::Named(NamedKey::Delete), _) => Some("deleteWordForward:"),
+                #[cfg(not(target_os = "macos"))]
+                (Key::Named(NamedKey::Backspace), _) => Some("deleteWordBackward:"),
+                _ => None,
+            };
+            if let Some(command) = command {
+                return self.apple_standard_keybinding(
+                    font_ctx,
+                    layout_ctx,
+                    shell_provider,
+                    command,
+                );
+            }
+        }
+
         let is_multiline = self.is_multiline;
         let editor = &mut self.editor;
         let mut driver = editor.driver(font_ctx, layout_ctx);
         match event.key {
+            // As in browsers, a password can't be copied out.
+            Key::Character(c) if masked && action_mod && matches!(c.as_str(), "c" | "x") => {
+                return None;
+            }
             Key::Character(c) if action_mod && matches!(c.as_str(), "c" | "x" | "v") => {
                 match c.to_lowercase().as_str() {
                     "c" => {
@@ -570,7 +724,7 @@ impl TextInputData {
         let before = self.snapshot();
         let generated =
             self.apple_standard_keybinding(font_ctx, layout_ctx, shell_provider, command);
-        self.record(kind, before, generated)
+        self.record(font_ctx, layout_ctx, kind, before, generated)
     }
 
     fn apple_standard_keybinding(
@@ -580,9 +734,14 @@ impl TextInputData {
         shell_provider: &dyn ShellProvider,
         command: &str,
     ) -> Option<GeneratedTextInputEvent> {
+        let masked = self.is_masked();
         let editor = &mut self.editor;
         let mut driver = editor.driver(font_ctx, layout_ctx);
         let is_multiline = self.is_multiline;
+        let command = match masked {
+            true => without_words(command),
+            false => command,
+        };
 
         match command {
             // Inserting Content
@@ -686,6 +845,7 @@ impl TextInputData {
                 return Some(GeneratedTextInputEvent::Input);
             }
             // Deletes the current selection, placing it in a temporary buffer, such as the Clipboard.
+            "yank:" if masked => {}
             "yank:" => {
                 if let Some(text) = driver.editor.selected_text() {
                     let _ = shell_provider.set_clipboard_text(text.to_owned());
@@ -974,7 +1134,7 @@ impl TextInputData {
         let before = self.snapshot();
         // Pasted text replaces the selection the way committed IME text does.
         let generated = self.ime(font_ctx, layout_ctx, BlitzImeEvent::Commit(text));
-        self.record(EditKind::Other, before, generated)
+        self.record(font_ctx, layout_ctx, EditKind::Other, before, generated)
     }
 
     pub(crate) fn apply_ime_event(
@@ -989,7 +1149,7 @@ impl TextInputData {
         }
         let before = self.snapshot();
         let generated = self.ime(font_ctx, layout_ctx, event);
-        self.record(EditKind::Typing, before, generated)
+        self.record(font_ctx, layout_ctx, EditKind::Typing, before, generated)
     }
 
     fn ime(
@@ -998,10 +1158,13 @@ impl TextInputData {
         layout_ctx: &mut LayoutContext<TextBrush>,
         event: BlitzImeEvent,
     ) -> Option<GeneratedTextInputEvent> {
+        let masked = self.is_masked();
         let editor = &mut self.editor;
         let mut driver = editor.driver(font_ctx, layout_ctx);
 
         match event {
+            // A composition is shown as it's typed, so a password input takes only its result.
+            BlitzImeEvent::Preedit(..) if masked => None,
             BlitzImeEvent::Enabled => {
                 // Do nothing
                 None
@@ -1049,7 +1212,46 @@ mod tests {
         layout_ctx: LayoutContext<TextBrush>,
     }
 
+    fn pressed(key: Key, modifiers: Modifiers) -> BlitzKeyEvent {
+        BlitzKeyEvent {
+            key,
+            code: Code::Unidentified,
+            modifiers,
+            location: Location::Standard,
+            is_auto_repeating: false,
+            is_composing: false,
+            state: KeyState::Pressed,
+            text: None,
+        }
+    }
+
     impl Input {
+        fn mask(&mut self, masked: bool) {
+            self.data
+                .set_masked(&mut self.font_ctx, &mut self.layout_ctx, masked);
+        }
+
+        fn command(&mut self, command: &str) {
+            self.data.apply_apple_standard_keybinding(
+                &mut self.font_ctx,
+                &mut self.layout_ctx,
+                &DummyShellProvider,
+                command,
+            );
+        }
+
+        fn commit(&mut self, text: &str) {
+            self.data.apply_ime_event(
+                &mut self.font_ctx,
+                &mut self.layout_ctx,
+                BlitzImeEvent::Commit(text.into()),
+            );
+        }
+
+        fn shown(&self) -> &str {
+            self.data.editor.raw_text()
+        }
+
         fn new() -> Self {
             let mut input = Self {
                 data: TextInputData::new(false),
@@ -1066,16 +1268,7 @@ mod tests {
         }
 
         fn press(&mut self, key: Key, modifiers: Modifiers) {
-            let event = BlitzKeyEvent {
-                key,
-                code: Code::Unidentified,
-                modifiers,
-                location: Location::Standard,
-                is_auto_repeating: false,
-                is_composing: false,
-                state: KeyState::Pressed,
-                text: None,
-            };
+            let event = pressed(key, modifiers);
             self.data.apply_keypress_event(
                 &mut self.font_ctx,
                 &mut self.layout_ctx,
@@ -1099,7 +1292,7 @@ mod tests {
         }
 
         fn text(&self) -> &str {
-            self.data.editor.raw_text()
+            self.data.value()
         }
     }
 
@@ -1153,6 +1346,139 @@ mod tests {
             .data
             .set_text(&mut input.font_ctx, &mut input.layout_ctx, "xyz");
         assert!(!input.data.can_undo());
+    }
+
+    fn password() -> Input {
+        let mut input = Input::new();
+        input.mask(true);
+        input
+    }
+
+    #[test]
+    fn a_password_shows_only_its_mask() {
+        let mut input = password();
+        input.type_text("ab\u{e9}\u{1f600}d");
+        assert_eq!(input.text(), "ab\u{e9}\u{1f600}d");
+        assert_eq!(input.shown(), "\u{2022}".repeat(5));
+
+        let none = Modifiers::empty();
+        input.press(Key::Named(NamedKey::ArrowLeft), none);
+        input.press(Key::Named(NamedKey::ArrowLeft), none);
+        input.type_text("X\u{2022}");
+        assert_eq!(input.text(), "ab\u{e9}X\u{2022}\u{1f600}d");
+        input.press(Key::Named(NamedKey::Delete), none);
+        assert_eq!(input.text(), "ab\u{e9}X\u{2022}d");
+        input.command("deleteBackward:");
+        assert_eq!(input.text(), "ab\u{e9}Xd");
+
+        input.press(Key::Named(NamedKey::ArrowLeft), Modifiers::SHIFT);
+        input.press(Key::Named(NamedKey::ArrowLeft), Modifiers::SHIFT);
+        input.commit("12");
+        assert_eq!(input.text(), "ab12d");
+        assert_eq!(input.shown(), "\u{2022}".repeat(5));
+        input.command("deleteToBeginningOfLine:");
+        assert_eq!(input.text(), "d");
+        input.press(Key::Character("a".into()), ACTION_MOD);
+        input.type_text("z");
+        assert_eq!(input.text(), "z");
+    }
+
+    #[test]
+    fn a_password_is_one_word() {
+        let mut input = password();
+        input.type_text("one two");
+        input.press(Key::Named(NamedKey::ArrowLeft), Modifiers::empty());
+        input.command("deleteWordBackward:");
+        assert_eq!(input.text(), "o");
+        input.type_text("n t");
+        input.press(Key::Named(NamedKey::ArrowLeft), ACTION_MOD);
+        input.press(Key::Named(NamedKey::ArrowRight), Modifiers::empty());
+        input.press(Key::Named(NamedKey::Delete), ACTION_MOD);
+        assert_eq!(input.text(), "n");
+        assert_eq!(input.shown(), "\u{2022}");
+    }
+
+    #[test]
+    fn a_password_undoes_and_redoes() {
+        let mut input = password();
+        input.type_text("ab");
+        input.press(Key::Named(NamedKey::ArrowLeft), Modifiers::empty());
+        input.type_text("cd");
+        input.undo();
+        assert_eq!((input.text(), input.shown().chars().count()), ("ab", 2));
+        input.redo();
+        assert_eq!((input.text(), input.shown().chars().count()), ("acdb", 4));
+        input.type_text("e");
+        assert_eq!(input.text(), "acdeb");
+    }
+
+    #[test]
+    fn a_password_is_never_copied_or_composed_in_view() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Clipboard(Mutex<Vec<String>>);
+        impl ShellProvider for Clipboard {
+            fn set_clipboard_text(
+                &self,
+                text: String,
+            ) -> Result<(), blitz_traits::shell::ClipboardError> {
+                self.0.lock().unwrap().push(text);
+                Ok(())
+            }
+        }
+
+        let mut input = password();
+        input.type_text("ab");
+        let clipboard = Clipboard::default();
+        for command in ["selectAll:", "yank:"] {
+            input.data.apply_apple_standard_keybinding(
+                &mut input.font_ctx,
+                &mut input.layout_ctx,
+                &clipboard,
+                command,
+            );
+        }
+        for key in ["a", "c", "x"] {
+            input.data.apply_keypress_event(
+                &mut input.font_ctx,
+                &mut input.layout_ctx,
+                &clipboard,
+                pressed(Key::Character(key.into()), ACTION_MOD),
+            );
+        }
+        assert_eq!(input.text(), "ab");
+        assert!(clipboard.0.lock().unwrap().is_empty());
+
+        input.press(Key::Named(NamedKey::End), Modifiers::empty());
+        input.data.apply_ime_event(
+            &mut input.font_ctx,
+            &mut input.layout_ctx,
+            BlitzImeEvent::Preedit("\u{b4}".into(), None),
+        );
+        assert_eq!((input.text(), input.shown().chars().count()), ("ab", 2));
+        input.commit("\u{e9}");
+        assert_eq!(
+            (input.text(), input.shown().chars().count()),
+            ("ab\u{e9}", 3)
+        );
+    }
+
+    #[test]
+    fn revealing_a_password_keeps_its_value_and_selection() {
+        let mut input = password();
+        input.type_text("\u{e9}bc");
+        input.press(Key::Named(NamedKey::ArrowLeft), Modifiers::SHIFT);
+        input.mask(false);
+        assert_eq!(input.shown(), "\u{e9}bc");
+        assert_eq!(input.data.editor.selected_text(), Some("c"));
+        input.mask(true);
+        assert_eq!(
+            (input.text(), input.shown().chars().count()),
+            ("\u{e9}bc", 3)
+        );
+        input.type_text("d");
+        assert_eq!(input.text(), "\u{e9}bd");
     }
 
     #[test]

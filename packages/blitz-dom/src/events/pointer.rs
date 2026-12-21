@@ -540,6 +540,7 @@ pub(crate) fn handle_pointerdown(
             let node = &mut doc.nodes[actual_target];
             let el = node.data.downcast_element_mut().unwrap();
             if let SpecialElementData::TextInput(ref mut text_input_data) = el.special_data {
+                let masked = text_input_data.is_masked();
                 let mut font_ctx = doc.font_ctx.lock().unwrap();
                 let mut driver = text_input_data
                     .editor
@@ -553,7 +554,7 @@ pub(crate) fn handle_pointerdown(
                             driver.move_to_point(tx as f32, ty as f32);
                         }
                     }
-                    2 => driver.select_word_at_point(tx as f32, ty as f32),
+                    2 if !masked => driver.select_word_at_point(tx as f32, ty as f32),
                     _ => driver.select_hard_line_at_point(tx as f32, ty as f32),
                 }
 
